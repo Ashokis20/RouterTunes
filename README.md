@@ -13,6 +13,7 @@
 - **Original + Latin transliteration:** View the original-script lyrics, Latin-script pronunciation/transliteration, or both together. This helps with reading lyrics in languages such as Telugu; it is transliteration, not a translation of the meaning into English.
 - **Lyrics display controls:** Switch between word-focused and line-focused lyric display, and import TTML/XML lyrics for a track.
 - **Offline listening:** Download tracks for local playback, keep available artwork and lyric sidecars with offline tracks, and import audio files from the device.
+- **Play music stored on your device:** Browse and add audio files from your phone or Android device using the file picker, then play them directly in RouterTunes without connecting to an FTP server.
 - **FTP recycle bin:** Move remote songs or albums to the RouterTunes trash folder and restore them while retained. By default, items are automatically deleted after 24 hours; the auto-expiry setting can be disabled.
 - **Google Cast:** Cast supported playback to compatible Cast devices on your network.
 - **Rich artwork experience:** Display static and supported animated album artwork, switch between square and fullscreen artwork, and enjoy artwork-driven theme colors and a blurred background effect in the lyrics view.
