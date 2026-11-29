@@ -1,67 +1,104 @@
 # RouterTunes
 
-RouterTunes is an Android music player for browsing and playing music stored on FTP servers, home servers, and network storage. This edition uses FTP connections configured by the user.
+**RouterTunes** is an FTP-based Android music player for streaming music from your own router, home server, or any compatible FTP server. Add your own server details and browse your remote music library without downloading every song before playback.
 
-## Features
+> **FTP-only edition:** RouterTunes uses FTP connections configured by the user. SMB/SMB1/SMB2/SMB3 and the Privacy Vault/SSH feature are not included.
 
-- Create, edit, select, and remove multiple FTP connection profiles.
-- Configure a connection name, server hostname or IP address, FTP port, username, password, and music root directory.
-- Scan and stream remote music through the local playback bridge.
-- Offline music downloads and local music-file import.
-- Album artwork and companion-file retrieval.
-- Synchronized TTML lyrics support.
-- Playback queue, shuffle, repeat, and playback notifications.
-- Google Cast integration where supported by the device and network.
+## Highlights
 
-## Connection security
+- **Use your own FTP server:** Connect to any reachable FTP server for which you have valid access permissions. The app is not locked to a particular router brand or network.
+- **Multiple FTP profiles:** Save and switch between connection profiles with a custom name, server hostname/IP, port, username, password, and music root folder.
+- **Direct remote music streaming:** Play supported tracks from the FTP library through the app's streaming bridge. The complete song does not need to be downloaded first.
+- **Lyrics alongside music:** Retrieve and display synchronized TTML/XML lyrics for supported tracks.
+- **Original + Latin transliteration:** View the original-script lyrics, Latin-script pronunciation/transliteration, or both together. This helps with reading lyrics in languages such as Telugu; it is transliteration, not a translation of the meaning into English.
+- **Lyrics display controls:** Switch between word-focused and line-focused lyric display, and import TTML/XML lyrics for a track.
+- **Offline listening:** Download tracks for local playback, keep available artwork and lyric sidecars with offline tracks, and import audio files from the device.
+- **FTP recycle bin:** Move remote songs or albums to the RouterTunes trash folder and restore them while retained. By default, items are automatically deleted after 24 hours; the auto-expiry setting can be disabled.
+- **Google Cast:** Cast supported playback to compatible Cast devices on your network.
+- **Rich artwork experience:** Display static and supported animated album artwork, switch between square and fullscreen artwork, and enjoy artwork-driven theme colors and a blurred background effect in the lyrics view.
+- **Player controls:** Playback queue, shuffle, repeat, playlists, favourites, and playback notification controls.
 
-- Saved FTP profile passwords are encrypted locally using AES-GCM with a key held in Android Keystore.
-- No router address, username, password, or music directory is preconfigured in the source.
-- Standard FTP does **not** encrypt credentials or traffic in transit. Use FTP only on trusted networks. FTPS and SFTP are not implemented.
-- Do not commit real router credentials, private keys, signing files, Firebase configuration, or personal network details.
+## Music and artwork formats
+
+Remote library audio extensions recognized by the app include:
+
+- M4A / MP4
+- AAC
+- FLAC
+- MP3
+- WAV
+- OGG
+- OPUS
+
+Artwork and companion files can include JPG/JPEG/PNG images and supported animated MP4, WebP, and GIF artwork. Availability depends on the files present on the FTP server and the server's permissions.
+
+## Lyrics
+
+RouterTunes supports synchronized TTML/XML lyric sidecars.
+
+Lyrics display options include:
+- Original lyrics in their source script.
+- Latin transliteration/pronunciation.
+- Original lyrics and Latin transliteration together.
+- Word-focused or line-focused display.
+
+**Language note:** Latin transliteration changes the script to make pronunciation easier to read. It does not translate Telugu or another language into English or change the lyrics' meaning.
+
+## Remote recycle bin
+
+The FTP recycle bin moves remote items into a hidden `.routertunes-trash` folder inside the configured FTP root. Items can be restored while they remain there. The default retention period is **24 hours**, and auto-expiry can be disabled in the app's setting.
+
+This is the remote FTP recycle bin. Removing an offline download deletes its local files; the current edition does not provide a separate offline recycle bin.
+
+The FTP account must have the necessary directory listing, read, write, rename, and delete permissions for the corresponding features to work.
+
+## FTP connection and security
+
+1. Open RouterTunes and go to **Settings / Connections**.
+2. Create a new connection profile.
+3. Enter a profile name, FTP hostname or IP address, port, username, password, and music root folder.
+4. Save the profile, select it, and connect/scan the library.
+
+Saved profile passwords are encrypted locally using AES-GCM with a key held in Android Keystore.
+
+**Important:** Standard FTP does not encrypt credentials or data while they travel across the network. Use it only on a trusted network. This edition does not implement FTPS or SFTP. The app does not ship with a preconfigured router address or shared credentials.
+
+## What this edition does not include
+
+- No SMB, SMB1, SMB2, or SMB3 connection support.
+- No Privacy Vault or SSH vault integration.
+- No FTPS or SFTP support.
+- No built-in router account or preconfigured router profiles.
 
 ## Requirements
 
-- Android Studio with the Android Gradle Plugin configured by this project.
-- JDK 17.
-- Android SDK Platform 36.
 - Android 8.0 (API 26) or newer.
+- For building: JDK 17 and Android SDK Platform 36.
 
-## Build
+## Build from source
 
 Windows PowerShell:
 
 ```powershell
 .\gradlew.bat assembleDebug
-```
+\`\`\`
 
 Linux or macOS:
 
-```bash
+\`\`\`bash
 chmod +x ./gradlew
 ./gradlew assembleDebug
-```
+\`\`\`
 
 The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
 
-## Add an FTP connection
-
-1. Open RouterTunes and open Settings / Connections.
-2. Choose **New connection**.
-3. Enter a display name, server hostname or IP address, FTP port, username, password, and music root folder.
-4. Choose **Save connection**.
-5. Choose **Connect & scan** to browse the remote music library.
-
-Connection profiles are stored locally on the device.
-
 ## Project details
 
-- Application ID: `com.ashok.routertunes`
-- Namespace: `com.ashok.routertunes`
-- Version: `5.0.0` (version code 38)
-- Minimum SDK: 26
-- Compile SDK: 36
-- Kotlin / Jetpack Compose UI
+- **Application ID:** `com.ashok.routertunes`
+- **Version:** `5.0.0` (version code 38)
+- **Minimum Android version:** Android 8.0 (API 26)
+- **Compile SDK:** 36
+- **UI:** Kotlin / Jetpack Compose
 
 ## License
 
