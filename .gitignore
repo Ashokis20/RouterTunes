@@ -1,0 +1,28 @@
+# Gradle / Android build outputs
+.gradle/
+**/build/
+local.properties
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Signing material and local secrets
+*.jks
+*.keystore
+key.properties
+secrets.properties
+.env
+.env.*
+
+# Firebase / service credentials (add only sanitized templates to Git)
+google-services.json
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

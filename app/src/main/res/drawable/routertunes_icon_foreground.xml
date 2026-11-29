@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Premium gradient background circle -->
+    <path android:fillColor="#FFD700" android:pathData="M54,4 C81.6,4 104,26.4 104,54 C104,81.6 81.6,104 54,104 C26.4,104 4,81.6 4,54 C4,26.4 26.4,4 54,4 Z"/>
+    <!-- Main music note body (white) -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M54,20 L54,62 C50,59 44,59 39,62 C32,66 31,75 37,79 C43,83 52,80 56,75 C58,72 59,69 59,65 L59,37 L83,29 L83,55 C78,52 72,53 67,56 C60,60 59,69 65,73 C71,77 80,74 84,69 C86,66 87,63 87,58 L87,14 Z"/>
+    <!-- Inner accent highlight (gold) -->
+    <path android:fillColor="#FFF8E1" android:pathData="M56,22 L56,48 C53,46 49,46 45,48 C41,51 40,57 44,60 C48,63 54,61 57,58 C58,56 59,54 59,51 L59,35 L72,29 L72,46 C69,44 65,45 62,47 C58,49 57,53 60,55 C63,57 68,55 71,53 C72,51 73,50 73,47 L73,16 Z"/>
+    <!-- Top sound wave (gold accent) -->
+    <path android:fillColor="#00000000" android:strokeColor="#FFD700" android:strokeWidth="3.5" android:strokeLineCap="round"
+        android:pathData="M72,14 C79,16 85,21 87,28"/>
+    <path android:fillColor="#00000000" android:strokeColor="#FFD700" android:strokeWidth="3.5" android:strokeLineCap="round"
+        android:pathData="M76,8 C87,10 95,17 98,28"/>
+    <!-- Small crown accent for premium feel -->
+    <path android:fillColor="#FFD700" android:pathData="M78,18 L81,14 L84,18 L87,14 L90,18 L84,22 Z"/>
+</vector>
