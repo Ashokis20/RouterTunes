@@ -308,8 +308,9 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
     var offlineStorage by remember {
         mutableStateOf(prefs.getString(PREF_OFFLINE_STORAGE, STORAGE_INTERNAL) ?: STORAGE_INTERNAL)
     }
-    var sdCardAvailable by remember { mutableStateOf(store.isSdCardAvailable()) }
+    var sdCardAvailable by remember { mutableStateOf(false) }
     var storageBusy by remember { mutableStateOf(false) }
+    var tracksNeedMigration by remember { mutableStateOf(false) }
     var storageMessage by remember { mutableStateOf<String?>(null) }
     var cloudSongs by remember { mutableStateOf<List<RemoteSong>>(emptyList()) }
     var offlineTracks by remember { mutableStateOf<List<OfflineTrack>>(emptyList()) }
@@ -445,6 +446,63 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
     var likedPaths by remember { mutableStateOf(prefs.getStringSet("liked", emptySet())?.toSet() ?: emptySet()) }
     val scope = rememberCoroutineScope()
 
+    fun selectSdCardStorage() {
+        scope.launch {
+            val available = withContext(Dispatchers.IO) {
+                store.isSdCardAvailable()
+            }
+            sdCardAvailable = available
+
+            if (available) {
+                offlineStorage = STORAGE_SD_CARD
+                prefs.edit().putString(PREF_OFFLINE_STORAGE, STORAGE_SD_CARD).apply()
+                status = "New offline downloads will use the SD card"
+            } else {
+                status = "No writable SD card detected. Insert or remount it first."
+            }
+            storageMessage = status
+        }
+    }
+
+    fun refreshSdCardAvailability() {
+        scope.launch {
+            val available = withContext(Dispatchers.IO) {
+                store.isSdCardAvailable()
+            }
+            sdCardAvailable = available
+            storageMessage = if (available) {
+                "SD card detected and writable"
+            } else {
+                "No writable SD card detected"
+            }
+        }
+    }
+
+    LaunchedEffect(settings) {
+        if (settings) {
+            sdCardAvailable = withContext(Dispatchers.IO) {
+                store.isSdCardAvailable()
+            }
+        }
+    }
+
+    LaunchedEffect(offlineStorage, offlineTracks) {
+        tracksNeedMigration = false
+
+        tracksNeedMigration = withContext(Dispatchers.IO) {
+            val offlineTargetDir = store.storageDir(offlineStorage)
+            val targetPrefix = offlineTargetDir?.absolutePath
+                ?.trimEnd(java.io.File.separatorChar)
+                ?.plus(java.io.File.separator)
+
+            offlineTracks.any { track ->
+                targetPrefix == null ||
+                    !java.io.File(track.audioPath).absolutePath.startsWith(targetPrefix)
+            }
+        }
+    }
+
+
     LaunchedEffect(screen, artwork, albumHero, selected?.path) {
         val paletteArtwork = if (screen == "album") albumHero ?: artwork else artwork ?: albumHero
         val palette = withContext(Dispatchers.Default) { albumPalette(paletteArtwork) }
@@ -474,30 +532,49 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
             storageMessage = status
             return
         }
-        if (offlineStorage == STORAGE_SD_CARD && !store.isSdCardAvailable()) {
-            sdCardAvailable = false
-            status = "Insert or remount the SD card before migrating downloads"
-            storageMessage = status
-            return
-        }
+
+        val targetStorage = offlineStorage
+        val previousTracks = offlineTracks
+
         storageBusy = true
         scope.launch {
             try {
-                val previousTracks = offlineTracks
-                val result = withContext(Dispatchers.IO) { store.migrateTracks(previousTracks, offlineStorage) }
+                val result = withContext(Dispatchers.IO) {
+                    if (targetStorage == STORAGE_SD_CARD && !store.isSdCardAvailable()) {
+                        null
+                    } else {
+                        store.migrateTracks(previousTracks, targetStorage)
+                    }
+                }
+
+                if (result == null) {
+                    sdCardAvailable = false
+                    status = "Insert or remount the SD card before migrating downloads"
+                    storageMessage = status
+                    return@launch
+                }
+
+                if (targetStorage == STORAGE_SD_CARD) {
+                    sdCardAvailable = true
+                }
+
                 if (result.success) {
-                    val replacements = previousTracks.zip(result.tracks).associate { it.first.audioPath to it.second }
+                    val replacements = previousTracks.zip(result.tracks)
+                        .associate { it.first.audioPath to it.second }
+
                     if (selected?.path?.startsWith("offline:") == true) {
                         player.stop()
                         playing = false
                         val oldPath = selected?.path?.removePrefix("offline:")
                         selected = oldPath?.let(replacements::get)?.let { store.toSong(it) } ?: selected
                     }
+
                     playbackQueue = playbackQueue.map { queued ->
                         if (queued.path.startsWith("offline:")) {
                             replacements[queued.path.removePrefix("offline:")]?.let { store.toSong(it) } ?: queued
                         } else queued
                     }
+
                     applyOfflineTracks(result.tracks, persist = false)
                     status = result.message
                     storageMessage = result.message
@@ -2575,49 +2652,25 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                         .background(if (offlineStorage == STORAGE_SD_CARD) Pink.copy(alpha = .12f) else Color(0xFF29252D))
                         .clickable {
-                            sdCardAvailable = store.isSdCardAvailable()
-                            if (sdCardAvailable) {
-                                offlineStorage = STORAGE_SD_CARD
-                                prefs.edit().putString(PREF_OFFLINE_STORAGE, STORAGE_SD_CARD).apply()
-                                status = "New offline downloads will use the SD card"
-                                storageMessage = status
-                            } else {
-                                status = "No writable SD card detected. Insert or remount it first."
-                                storageMessage = status
-                            }
+                            selectSdCardStorage()
                         }.padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     RadioButton(selected = offlineStorage == STORAGE_SD_CARD, onClick = {
-                        sdCardAvailable = store.isSdCardAvailable()
-                        if (sdCardAvailable) {
-                            offlineStorage = STORAGE_SD_CARD
-                            prefs.edit().putString(PREF_OFFLINE_STORAGE, STORAGE_SD_CARD).apply()
-                            status = "New offline downloads will use the SD card"
-                            storageMessage = status
-                        } else {
-                            status = "No writable SD card detected. Insert or remount it first."
-                            storageMessage = status
-                        }
+                        selectSdCardStorage()
                     })
                     Column(Modifier.weight(1f)) {
                         Text("SD card", color = Color.White)
                         Text(if (sdCardAvailable) "Removable storage available" else "No removable SD card detected", color = if (sdCardAvailable) Color(0xFF75D69C) else Grey, fontSize = 10.sp)
                     }
                     IconButton(onClick = {
-                        sdCardAvailable = store.isSdCardAvailable()
-                        storageMessage = if (sdCardAvailable) "SD card detected and writable" else "No writable SD card detected"
+                        refreshSdCardAvailability()
                     }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh SD card status", tint = Grey)
                     }
                 }
                 if (offlineStorage == STORAGE_SD_CARD && !sdCardAvailable) {
                     Text("The SD card is selected but unavailable. New downloads temporarily use internal storage; existing SD-card files are not deleted.", color = Color(0xFFFFC078), fontSize = 10.sp)
-                }
-                val offlineTargetDir = store.storageDir(offlineStorage)
-                val targetPrefix = offlineTargetDir?.absolutePath?.trimEnd(java.io.File.separatorChar)?.plus(java.io.File.separator)
-                val tracksNeedMigration = offlineTracks.any { track ->
-                    targetPrefix == null || !java.io.File(track.audioPath).absolutePath.startsWith(targetPrefix)
                 }
                 OutlinedButton(
                     onClick = { migrateOfflineLibrary() },
