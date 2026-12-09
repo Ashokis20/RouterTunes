@@ -42,15 +42,155 @@ data class BinItem(
 )
 
 const val BIN_RETENTION_MS = 24L * 60L * 60L * 1000L
+const val PREF_OFFLINE_STORAGE = "offlineStorage"
+const val STORAGE_INTERNAL = "internal"
+const val STORAGE_SD_CARD = "sd_card"
+
+data class OfflineMigrationResult(
+    val success: Boolean,
+    val tracks: List<OfflineTrack>,
+    val movedCount: Int,
+    val message: String
+)
 
 class OfflineStore(private val context: Context, private val prefs: SharedPreferences) {
 
+    private fun internalMusicBase(): File =
+        context.getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC) ?: context.filesDir
+
+    /** Returns the app-specific Music directory on the removable card, if it is mounted and writable. */
+    fun sdCardMusicBase(): File? {
+        return context.getExternalFilesDirs(android.os.Environment.DIRECTORY_MUSIC)
+            .filterNotNull()
+            .firstOrNull { candidate ->
+                runCatching {
+                    android.os.Environment.isExternalStorageRemovable(candidate) &&
+                        android.os.Environment.getExternalStorageState(candidate) == android.os.Environment.MEDIA_MOUNTED &&
+                        (candidate.isDirectory || candidate.mkdirs()) && candidate.canWrite()
+                }.getOrDefault(false)
+            }
+    }
+
+    fun isSdCardAvailable(): Boolean = sdCardMusicBase() != null
+
+    /** A stable folder for the selected target. SD-card selection is not silently rewritten if the card is absent. */
+    fun storageDir(storage: String): File? {
+        val base = when (storage) {
+            STORAGE_SD_CARD -> sdCardMusicBase() ?: return null
+            else -> internalMusicBase()
+        }
+        return File(base, "RouterTunes").apply {
+            if (!exists()) mkdirs()
+        }.takeIf { it.isDirectory && it.canWrite() }
+    }
+
+    fun isTrackInStorage(track: OfflineTrack, storage: String): Boolean {
+        val directory = storageDir(storage) ?: return false
+        val prefix = directory.absolutePath.trimEnd(File.separatorChar) + File.separator
+        return File(track.audioPath).absolutePath.startsWith(prefix)
+    }
+
+    /** New downloads follow the selected destination; if a selected SD card is absent, use internal storage. */
     fun offlineDir(): File {
-        val base = context.getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC) ?: context.filesDir
-        return File(base, "RouterTunes").apply { mkdirs() }
+        val selected = prefs.getString(PREF_OFFLINE_STORAGE, STORAGE_INTERNAL) ?: STORAGE_INTERNAL
+        return storageDir(selected) ?: storageDir(STORAGE_INTERNAL) ?: context.filesDir
     }
 
     fun metaDir(audioPath: String): File = File("$audioPath.meta")
+
+    /**
+     * Copies all offline audio and sidecars to the selected storage, commits the new index,
+     * and only then removes the old copies. On any copy/index failure, originals are retained.
+     * Call from an IO dispatcher.
+     */
+    fun migrateTracks(tracks: List<OfflineTrack>, targetStorage: String): OfflineMigrationResult {
+        val destinationDir = storageDir(targetStorage)
+            ?: return OfflineMigrationResult(false, tracks, 0, "The selected storage is not available or writable.")
+        val updated = mutableListOf<OfflineTrack>()
+        val copiedPairs = mutableListOf<Pair<File, File>>()
+        val createdFiles = mutableListOf<File>()
+
+        try {
+            tracks.forEach { track ->
+                val source = File(track.audioPath)
+                if (!source.isFile) throw IllegalStateException("Missing offline file: ${track.fileName}")
+                if (source.absoluteFile.parentFile == destinationDir.absoluteFile) {
+                    updated += track
+                    return@forEach
+                }
+
+                val extension = source.extension
+                val stem = source.nameWithoutExtension
+                var destination = File(destinationDir, source.name)
+                var suffix = 1
+                while (destination.exists() || File("${destination.absolutePath}.meta").exists()) {
+                    val candidateName = if (extension.isBlank()) "${stem}_$suffix" else "${stem}_$suffix.$extension"
+                    destination = File(destinationDir, candidateName)
+                    suffix++
+                }
+
+                val audioTemp = File(destinationDir, ".${destination.name}.${java.util.UUID.randomUUID()}.tmp")
+                try {
+                    source.copyTo(audioTemp, overwrite = false)
+                    if (!audioTemp.renameTo(destination)) {
+                        throw IllegalStateException("Could not finish copying ${track.fileName}")
+                    }
+                } catch (error: Exception) {
+                    audioTemp.delete()
+                    throw error
+                }
+                createdFiles += destination
+
+                val sourceMeta = metaDir(source.absolutePath)
+                val destinationMeta = metaDir(destination.absolutePath)
+                if (sourceMeta.isDirectory) {
+                    val metaTemp = File(destinationDir, ".${destination.name}.meta.${java.util.UUID.randomUUID()}.tmp")
+                    try {
+                        val copied = sourceMeta.copyRecursively(metaTemp, overwrite = false)
+                        if (!copied || !metaTemp.renameTo(destinationMeta)) {
+                            throw IllegalStateException("Could not copy lyrics/artwork for ${track.fileName}")
+                        }
+                        createdFiles += destinationMeta
+                    } catch (error: Exception) {
+                        metaTemp.deleteRecursively()
+                        throw error
+                    }
+                }
+
+                copiedPairs += source to destination
+                updated += track.copy(audioPath = destination.absolutePath)
+            }
+
+            val pathUpdates = copiedPairs.associate { (oldFile, newFile) ->
+                oldFile.absolutePath to newFile.absolutePath
+            }
+            if (!writeMigratedTracks(updated, pathUpdates)) {
+                throw IllegalStateException("Could not save the updated offline library index")
+            }
+
+            // The new index is durable now; old copies can safely be removed.
+            copiedPairs.forEach { (source, _) ->
+                runCatching { source.delete() }
+                runCatching { metaDir(source.absolutePath).deleteRecursively() }
+            }
+            return OfflineMigrationResult(
+                success = true,
+                tracks = updated,
+                movedCount = copiedPairs.size,
+                message = if (copiedPairs.isEmpty()) "All offline downloads are already in this location." else "Moved ${copiedPairs.size} offline download(s)."
+            )
+        } catch (error: Exception) {
+            createdFiles.forEach { file ->
+                runCatching { if (file.isDirectory) file.deleteRecursively() else file.delete() }
+            }
+            return OfflineMigrationResult(
+                success = false,
+                tracks = tracks,
+                movedCount = 0,
+                message = error.localizedMessage ?: "Migration failed. Your original downloads were kept."
+            )
+        }
+    }
 
     // ---------------------------------------------------------------- offline index
 
@@ -87,7 +227,12 @@ class OfflineStore(private val context: Context, private val prefs: SharedPrefer
     }
 
     fun saveTracks(tracks: List<OfflineTrack>) {
+        writeTracks(tracks, synchronous = false)
+    }
+
+    private fun writeTracks(tracks: List<OfflineTrack>, synchronous: Boolean): Boolean {
         val array = JSONArray()
+        val currentPaths = tracks.map { it.audioPath }.toSet()
         tracks.forEach { t ->
             array.put(JSONObject()
                 .put("audioPath", t.audioPath).put("fileName", t.fileName)
@@ -95,10 +240,63 @@ class OfflineStore(private val context: Context, private val prefs: SharedPrefer
                 .put("router", t.router).put("remotePath", t.remotePath)
                 .put("savedAt", t.savedAt))
         }
-        prefs.edit()
+        // Keep references to files on an unmounted SD card. They are not shown while absent,
+        // but must not disappear from the index when another song is downloaded or removed.
+        val missingPaths = linkedSetOf<String>()
+        runCatching {
+            val oldArray = JSONArray(prefs.getString("offlineIndex", "[]") ?: "[]")
+            for (index in 0 until oldArray.length()) {
+                val item = oldArray.optJSONObject(index) ?: continue
+                val path = item.optString("audioPath")
+                if (path.isNotBlank() && path !in currentPaths && !File(path).isFile) {
+                    array.put(JSONObject(item.toString()))
+                    missingPaths += path
+                }
+            }
+        }
+        val oldFiles = prefs.getStringSet("offlineFiles", emptySet()).orEmpty()
+        oldFiles.filterTo(missingPaths) { it !in currentPaths && !File(it).isFile }
+        val editor = prefs.edit()
             .putString("offlineIndex", array.toString())
-            .putStringSet("offlineFiles", tracks.map { it.audioPath }.toSet())
-            .apply()
+            .putStringSet("offlineFiles", currentPaths + missingPaths)
+        return if (synchronous) editor.commit() else { editor.apply(); true }
+    }
+
+    /** Update paths for migrated files while retaining index entries whose storage is temporarily absent. */
+    private fun writeMigratedTracks(
+        visibleTracks: List<OfflineTrack>,
+        pathUpdates: Map<String, String>
+    ): Boolean {
+        val oldArray = JSONArray(prefs.getString("offlineIndex", "[]") ?: "[]")
+        val newArray = JSONArray()
+        val indexedPaths = HashSet<String>()
+        for (index in 0 until oldArray.length()) {
+            val oldObject = oldArray.optJSONObject(index) ?: continue
+            val oldPath = oldObject.optString("audioPath")
+            val newObject = JSONObject(oldObject.toString())
+            pathUpdates[oldPath]?.let { newObject.put("audioPath", it) }
+            val resultingPath = newObject.optString("audioPath")
+            if (resultingPath.isNotBlank()) indexedPaths += resultingPath
+            newArray.put(newObject)
+        }
+        // Older app versions may have only populated offlineFiles, with no JSON index entry.
+        visibleTracks.forEach { track ->
+            if (track.audioPath !in indexedPaths) {
+                newArray.put(JSONObject()
+                    .put("audioPath", track.audioPath).put("fileName", track.fileName)
+                    .put("album", track.album).put("artist", track.artist)
+                    .put("router", track.router).put("remotePath", track.remotePath)
+                    .put("savedAt", track.savedAt))
+                indexedPaths += track.audioPath
+            }
+        }
+        val oldFiles = prefs.getStringSet("offlineFiles", emptySet()).orEmpty()
+        val newFiles = oldFiles.map { pathUpdates[it] ?: it }.toMutableSet()
+        visibleTracks.forEach { newFiles += it.audioPath }
+        return prefs.edit()
+            .putString("offlineIndex", newArray.toString())
+            .putStringSet("offlineFiles", newFiles)
+            .commit()
     }
 
     fun toSong(t: OfflineTrack): RemoteSong {

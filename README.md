@@ -78,25 +78,36 @@ Saved profile passwords are encrypted locally using AES-GCM with a key held in A
 
 ## Build from source
 
+Requirements: JDK 17 and Android SDK Platform 36.
+
 Windows PowerShell:
 
 ```powershell
-.\gradlew.bat assembleDebug
-\`\`\`
+.\\gradlew.bat assembleDebug
+```
 
 Linux or macOS:
 
-\`\`\`bash
+```bash
 chmod +x ./gradlew
 ./gradlew assembleDebug
-\`\`\`
+```
 
 The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
+
+## Version 5.0.2 startup reliability update
+
+- Restores saved local audio display names on an IO worker instead of querying Android document/media providers on the main thread.
+- Restores the offline index asynchronously so slow or stale emulated-storage/FUSE paths cannot delay the first screen or prevent the saved FTP profile scan from starting.
+- Keeps local document-provider metadata lookups, recycle-bin restoration, and previous-crash-report file access off the UI thread.
+- Uses a fallback URI name immediately while saved local display names are resolved in the background.
+- Preserves the existing application ID and stored app data.
+- This is a startup I/O hardening update, not proof that every Android kernel-level `D (disk sleep)` condition is fixed; such a state can also originate below the app in Android storage or device I/O.
 
 ## Project details
 
 - **Application ID:** `com.ashok.routertunes`
-- **Version:** `5.0.0` (version code 38)
+- **Version:** `5.0.2` (version code 40)
 - **Minimum Android version:** Android 8.0 (API 26)
 - **Compile SDK:** 36
 - **UI:** Kotlin / Jetpack Compose

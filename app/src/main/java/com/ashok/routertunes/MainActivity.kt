@@ -305,6 +305,12 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
 
     var connectedHost by remember { mutableStateOf("") }
     val store = remember { OfflineStore(ctx, prefs) }
+    var offlineStorage by remember {
+        mutableStateOf(prefs.getString(PREF_OFFLINE_STORAGE, STORAGE_INTERNAL) ?: STORAGE_INTERNAL)
+    }
+    var sdCardAvailable by remember { mutableStateOf(store.isSdCardAvailable()) }
+    var storageBusy by remember { mutableStateOf(false) }
+    var storageMessage by remember { mutableStateOf<String?>(null) }
     var cloudSongs by remember { mutableStateOf<List<RemoteSong>>(emptyList()) }
     var offlineTracks by remember { mutableStateOf<List<OfflineTrack>>(emptyList()) }
     var offlineArt by remember { mutableStateOf<Map<String, android.graphics.Bitmap>>(emptyMap()) }
@@ -461,6 +467,51 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
         offlineSongs = list.map { store.toSong(it) }
         if (persist) store.saveTracks(list)
     }
+    fun migrateOfflineLibrary() {
+        if (storageBusy) return
+        if (playing) {
+            status = "Pause playback before moving offline downloads"
+            storageMessage = status
+            return
+        }
+        if (offlineStorage == STORAGE_SD_CARD && !store.isSdCardAvailable()) {
+            sdCardAvailable = false
+            status = "Insert or remount the SD card before migrating downloads"
+            storageMessage = status
+            return
+        }
+        storageBusy = true
+        scope.launch {
+            try {
+                val previousTracks = offlineTracks
+                val result = withContext(Dispatchers.IO) { store.migrateTracks(previousTracks, offlineStorage) }
+                if (result.success) {
+                    val replacements = previousTracks.zip(result.tracks).associate { it.first.audioPath to it.second }
+                    if (selected?.path?.startsWith("offline:") == true) {
+                        player.stop()
+                        playing = false
+                        val oldPath = selected?.path?.removePrefix("offline:")
+                        selected = oldPath?.let(replacements::get)?.let { store.toSong(it) } ?: selected
+                    }
+                    playbackQueue = playbackQueue.map { queued ->
+                        if (queued.path.startsWith("offline:")) {
+                            replacements[queued.path.removePrefix("offline:")]?.let { store.toSong(it) } ?: queued
+                        } else queued
+                    }
+                    applyOfflineTracks(result.tracks, persist = false)
+                    status = result.message
+                    storageMessage = result.message
+                } else {
+                    status = "Storage migration failed: ${result.message}"
+                    storageMessage = status
+                }
+            } catch (error: Exception) {
+                storageMessage = "Storage migration failed: ${error.localizedMessage ?: error.javaClass.simpleName}"
+            } finally {
+                storageBusy = false
+            }
+        }
+    }
     fun trackFor(song: RemoteSong): OfflineTrack? =
         if (song.path.startsWith("offline:")) offlineTracks.firstOrNull { it.playerPath == song.path } else null
     // Likes and playlists use the router path, so a song stays liked/in its playlist whether it is
@@ -501,20 +552,33 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
     }
 
     val localPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        val added = uris.mapNotNull { uri ->
-            try {
-                ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Exception) {}
-            val name = runCatching {
-                ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-            }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Local audio"
-            RemoteSong(name, "local:${uri}", 0L, uri.toString())
+        // Document providers can block while resolving metadata, particularly for removable storage.
+        // Resolve names on an I/O worker rather than blocking the Compose/UI thread.
+        scope.launch {
+            val added = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    try {
+                        ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    } catch (_: Exception) {}
+                    val name = runCatching {
+                        ctx.contentResolver.query(
+                            uri,
+                            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                            null,
+                            null,
+                            null
+                        )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+                    }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: uri.lastPathSegment?.substringAfterLast('/')
+                        ?: "Local audio"
+                    RemoteSong(name, "local:${uri}", 0L, uri.toString())
+                }
+            }
+            localSongs = (localSongs + added).distinctBy { it.localUri }
+            rebuildSongs()
+            prefs.edit().putStringSet("localUris", localSongs.mapNotNull { it.localUri }.toSet()).apply()
+            status = "${added.size} local tracks added"
         }
-        localSongs = (localSongs + added).distinctBy { it.localUri }
-        rebuildSongs()
-        prefs.edit().putStringSet("localUris", localSongs.mapNotNull { it.localUri }.toSet()).apply()
-        status = "${added.size} local tracks added"
     }
     val addLyricsPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val targetPath = lyricsImportTargetPath
@@ -601,27 +665,70 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
     }
 
     LaunchedEffect(Unit) {
-        val restoredLocal = prefs.getStringSet("localUris", emptySet()).orEmpty().mapNotNull { raw ->
+        // Restore saved local URIs without querying document/media providers on the UI thread.
+        // Some Android 16 providers (or stale removable-storage URIs) can block inside query().
+        // Show a safe fallback name immediately, then resolve display names on an IO worker.
+        val savedLocalUris = prefs.getStringSet("localUris", emptySet()).orEmpty().toList()
+        localSongs = savedLocalUris.map { raw ->
             val uri = Uri.parse(raw)
-            val name = runCatching {
-                ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-            }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Local audio"
-            RemoteSong(name, "local:$raw", 0L, raw)
+            val fallbackName = uri.lastPathSegment?.substringAfterLast('/') ?: "Local audio"
+            RemoteSong(fallbackName, "local:$raw", 0L, raw)
         }
-        localSongs = restoredLocal
         rebuildSongs()
-        val savedTracks = withContext(Dispatchers.IO) { store.loadTracks() }
-        applyOfflineTracks(savedTracks, persist = false)
-        binItems = store.loadBin()
-        val crashFile = java.io.File(ctx.filesDir, "last_crash.txt")
-        if (crashFile.isFile) {
-            val report = runCatching { crashFile.readText().take(4000) }.getOrNull()
-            val fixedCastCrash = report?.contains("MediaRouteButton.showDialog") == true ||
-                report?.contains("Activity must be a subclass of FragmentActivity") == true
-            crashReport = report?.takeUnless { fixedCastCrash }
-            runCatching { crashFile.delete() }
+
+        scope.launch(Dispatchers.IO) {
+            val namedLocalSongs = savedLocalUris.map { raw ->
+                val uri = Uri.parse(raw)
+                val name = runCatching {
+                    ctx.contentResolver.query(
+                        uri,
+                        arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: uri.lastPathSegment?.substringAfterLast('/')
+                    ?: "Local audio"
+                RemoteSong(name, "local:$raw", 0L, raw)
+            }
+            withContext(Dispatchers.Main) {
+                localSongs = namedLocalSongs
+                rebuildSongs()
+            }
         }
+
+        // File existence checks can traverse Android's emulated-storage/FUSE layer.
+        // Keep that work off the startup coroutine so a slow or stale path cannot delay
+        // the first screen or prevent the saved FTP profile from being scanned.
+        scope.launch(Dispatchers.IO) {
+            val savedTracks = runCatching { store.loadTracks() }.getOrElse {
+                android.util.Log.e("RouterTunesStartup", "Could not restore offline index", it)
+                emptyList()
+            }
+            withContext(Dispatchers.Main) {
+                applyOfflineTracks(savedTracks, persist = false)
+            }
+        }
+
+        val startupRecords = withContext(Dispatchers.IO) {
+            val restoredBin = runCatching { store.loadBin() }.getOrElse {
+                android.util.Log.e("RouterTunesStartup", "Could not restore recycle-bin index", it)
+                emptyList()
+            }
+            val crashFile = java.io.File(ctx.filesDir, "last_crash.txt")
+            val report = if (runCatching { crashFile.isFile }.getOrDefault(false)) {
+                runCatching { crashFile.readText().take(4000) }.getOrNull().also {
+                    runCatching { crashFile.delete() }
+                }
+            } else null
+            restoredBin to report
+        }
+        binItems = startupRecords.first
+        val report = startupRecords.second
+        val fixedCastCrash = report?.contains("MediaRouteButton.showDialog") == true ||
+            report?.contains("Activity must be a subclass of FragmentActivity") == true
+        crashReport = report?.takeUnless { fixedCastCrash }
         if (savedProfiles.isNotEmpty()) {
             val activeProfile = savedProfiles.firstOrNull { it.name == profileName } ?: savedProfiles.first()
             selectProfile(activeProfile)
@@ -2435,6 +2542,95 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
                 OutlinedButton(onClick = { localPicker.launch(arrayOf("audio/*")) }, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.FolderOpen, null); Spacer(Modifier.width(8.dp)); Text("Add local music files")
                 }
+                HorizontalDivider(color = Color(0xFF403743))
+                Text("Offline storage", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Text("Choose where RouterTunes saves downloaded songs, lyrics and artwork.", color = Grey, fontSize = 11.sp)
+                Text(
+                    "Private to RouterTunes: downloads stay in the app-specific folder on the selected storage and are not exposed as shared music files to other apps.",
+                    color = Color(0xFF75D69C), fontSize = 10.sp
+                )
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                        .background(if (offlineStorage == STORAGE_INTERNAL) Pink.copy(alpha = .12f) else Color(0xFF29252D))
+                        .clickable {
+                            offlineStorage = STORAGE_INTERNAL
+                            prefs.edit().putString(PREF_OFFLINE_STORAGE, STORAGE_INTERNAL).apply()
+                            status = "New offline downloads will use internal storage"
+                            storageMessage = status
+                        }.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RadioButton(selected = offlineStorage == STORAGE_INTERNAL, onClick = {
+                        offlineStorage = STORAGE_INTERNAL
+                        prefs.edit().putString(PREF_OFFLINE_STORAGE, STORAGE_INTERNAL).apply()
+                        status = "New offline downloads will use internal storage"
+                        storageMessage = status
+                    })
+                    Column(Modifier.weight(1f)) {
+                        Text("Internal storage", color = Color.White)
+                        Text("Phone app storage", color = Grey, fontSize = 10.sp)
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                        .background(if (offlineStorage == STORAGE_SD_CARD) Pink.copy(alpha = .12f) else Color(0xFF29252D))
+                        .clickable {
+                            sdCardAvailable = store.isSdCardAvailable()
+                            if (sdCardAvailable) {
+                                offlineStorage = STORAGE_SD_CARD
+                                prefs.edit().putString(PREF_OFFLINE_STORAGE, STORAGE_SD_CARD).apply()
+                                status = "New offline downloads will use the SD card"
+                                storageMessage = status
+                            } else {
+                                status = "No writable SD card detected. Insert or remount it first."
+                                storageMessage = status
+                            }
+                        }.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RadioButton(selected = offlineStorage == STORAGE_SD_CARD, onClick = {
+                        sdCardAvailable = store.isSdCardAvailable()
+                        if (sdCardAvailable) {
+                            offlineStorage = STORAGE_SD_CARD
+                            prefs.edit().putString(PREF_OFFLINE_STORAGE, STORAGE_SD_CARD).apply()
+                            status = "New offline downloads will use the SD card"
+                            storageMessage = status
+                        } else {
+                            status = "No writable SD card detected. Insert or remount it first."
+                            storageMessage = status
+                        }
+                    })
+                    Column(Modifier.weight(1f)) {
+                        Text("SD card", color = Color.White)
+                        Text(if (sdCardAvailable) "Removable storage available" else "No removable SD card detected", color = if (sdCardAvailable) Color(0xFF75D69C) else Grey, fontSize = 10.sp)
+                    }
+                    IconButton(onClick = {
+                        sdCardAvailable = store.isSdCardAvailable()
+                        storageMessage = if (sdCardAvailable) "SD card detected and writable" else "No writable SD card detected"
+                    }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh SD card status", tint = Grey)
+                    }
+                }
+                if (offlineStorage == STORAGE_SD_CARD && !sdCardAvailable) {
+                    Text("The SD card is selected but unavailable. New downloads temporarily use internal storage; existing SD-card files are not deleted.", color = Color(0xFFFFC078), fontSize = 10.sp)
+                }
+                val offlineTargetDir = store.storageDir(offlineStorage)
+                val targetPrefix = offlineTargetDir?.absolutePath?.trimEnd(java.io.File.separatorChar)?.plus(java.io.File.separator)
+                val tracksNeedMigration = offlineTracks.any { track ->
+                    targetPrefix == null || !java.io.File(track.audioPath).absolutePath.startsWith(targetPrefix)
+                }
+                OutlinedButton(
+                    onClick = { migrateOfflineLibrary() },
+                    enabled = tracksNeedMigration && !storageBusy && !playing && (offlineStorage != STORAGE_SD_CARD || sdCardAvailable),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (storageBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Icon(Icons.Default.SwapHoriz, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (storageBusy) "Moving offline downloads…" else "Move existing downloads here")
+                }
+                Text("Existing downloads stay where they are until you move them. Migration copies audio and sidecars first, updates the library index, then removes the old copies.", color = Grey, fontSize = 10.sp)
+                storageMessage?.let { Text(it, color = if (it.contains("failed", true) || it.contains("not detected", true)) Color(0xFFFFC078) else Pink, fontSize = 11.sp) }
                 HorizontalDivider(color = Color(0xFF403743))
                 Text("Playback preferences", color = Color.White, fontWeight = FontWeight.SemiBold)
                 Row(verticalAlignment = Alignment.CenterVertically) {

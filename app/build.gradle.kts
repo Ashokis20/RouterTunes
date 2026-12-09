@@ -10,12 +10,22 @@ android {
         applicationId = "com.ashok.routertunes"
         minSdk = 26
         targetSdk = 35
-        versionCode = 38
-        versionName = "5.0.0"
+        versionCode = 40
+        versionName = "5.0.2"
     }
     buildFeatures { compose = true }
+    signingConfigs {
+        create("release") {
+            storeFile = file(providers.gradleProperty("ROUTERTUNES_STORE_FILE").get())
+            storePassword = providers.gradleProperty("ROUTERTUNES_STORE_PASSWORD").get()
+            keyAlias = providers.gradleProperty("ROUTERTUNES_KEY_ALIAS").get()
+            keyPassword = providers.gradleProperty("ROUTERTUNES_KEY_PASSWORD").get()
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isDebuggable = false
             isMinifyEnabled = false
         }
