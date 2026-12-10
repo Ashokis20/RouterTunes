@@ -16,6 +16,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -346,6 +347,7 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
     var showTrackActionsMenu by remember { mutableStateOf(false) }
     
     var showSongDetails by remember { mutableStateOf(false) }
+    var showExitConfirmation by remember { mutableStateOf(false) }
     // Keep Cast error dialog state as an explicit State holder. This avoids a delegated getter in the dialog composition path.
     val showCastErrorState = remember { mutableStateOf<String?>(null) }
     var pendingCastUrl by remember { mutableStateOf<String?>(null) }
@@ -407,6 +409,7 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
         status = "${profile.name} selected"
     }
     var playing by remember { mutableStateOf(false) }
+    var playbackEnded by remember { mutableStateOf(false) }
     var position by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
     var showQuality by remember { mutableStateOf(false) }
@@ -565,6 +568,7 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
                     if (selected?.path?.startsWith("offline:") == true) {
                         player.stop()
                         playing = false
+                        playbackEnded = false
                         val oldPath = selected?.path?.removePrefix("offline:")
                         selected = oldPath?.let(replacements::get)?.let { store.toSong(it) } ?: selected
                     }
@@ -874,7 +878,7 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
         val paths = tracks.map { it.audioPath }.toSet()
         val current = selected
         if (current != null && current.path.startsWith("offline:") && current.path.removePrefix("offline:") in paths) {
-            player.stop(); playing = false; selected = null
+            player.stop(); playing = false; playbackEnded = false; selected = null
             if (screen == "player" || screen == "lyrics" || screen == "queue") screen = "library"
             PlaybackNotificationService.stop(ctx)
         }
@@ -991,7 +995,9 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
                     b.fetchSidecars(t.remotePath.substringBeforeLast('/', ""), t.remotePath.substringAfterLast('/').substringBeforeLast('.'), true)
                 } catch (_: Exception) { Sidecars() }
             }
-            withContext(Dispatchers.IO) { store.saveSidecars(t.audioPath, sc) }
+            if (sc.success) {
+                withContext(Dispatchers.IO) { store.saveSidecars(t.audioPath, sc) }
+            }
         }
     }
 
@@ -1009,6 +1015,7 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
     }
 
     fun startSong(song: RemoteSong) {
+        playbackEnded = false
         if (castSession?.isConnected == true) {
             if (screen == "library" || screen == "album") playerReturn = screen
             selected = song
@@ -1094,7 +1101,15 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
             if (shouldPlay) remote.play() else remote.pause()
             return
         }
-        if (shouldPlay) player.play() else player.pause()
+        if (shouldPlay) {
+            if (playbackEnded) {
+                selected?.let { startSong(it) } ?: player.play()
+            } else {
+                player.play()
+            }
+        } else {
+            player.pause()
+        }
     }
 
     fun seekTo(target: Long) {
@@ -1265,6 +1280,7 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
         val song = playbackQueue[index]
         val activeSession = castSession?.takeIf { it.isConnected }
         if (activeSession != null) {
+            playbackEnded = false
             selected = song
             position = 0L
             duration = 0L
@@ -1553,8 +1569,14 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
 
     val offlineDetailOpen = libraryTab == "Offline" &&
         (offlineArtistSel != null || offlinePlaylistSel != null || offlineCategory == "Bin")
-    BackHandler(enabled = screen != "library" || settings || offlineDetailOpen) {
+    val offlineRootOpen = screen == "library" &&
+        libraryTab == "Offline" && !settings && !offlineDetailOpen
+
+    BackHandler(
+        enabled = screen != "library" || settings || offlineDetailOpen || offlineRootOpen
+    ) {
         when {
+            showExitConfirmation -> showExitConfirmation = false
             settings -> settings = false
             screen == "lyrics" -> screen = "player"
             screen == "queue" -> screen = "player"
@@ -1566,6 +1588,7 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
             offlineArtistSel != null -> offlineArtistSel = null
             offlinePlaylistSel != null -> offlinePlaylistSel = null
             offlineCategory == "Bin" -> offlineCategory = "Songs"
+            offlineRootOpen -> showExitConfirmation = true
             else -> settings = false
         }
     }
@@ -1588,7 +1611,11 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
                 MediaPlayer.Event.Playing -> { playing = true; status = "Playing" }
                 MediaPlayer.Event.Paused -> { playing = false; status = "Paused" }
                 MediaPlayer.Event.Stopped -> playing = false
-                MediaPlayer.Event.EndReached -> { playing = false; nextTrack(manual = false) }
+                MediaPlayer.Event.EndReached -> {
+                    playbackEnded = true
+                    playing = false
+                    nextTrack(manual = false)
+                }
                 MediaPlayer.Event.EncounteredError -> { playing = false; status = "Playback failed. Check FTP path, server and codec." }
             }
             // Only publish state-changing events. Stopped/EndReached are emitted during
@@ -1610,7 +1637,12 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
         var sampledPosition = 0L
         var lastNotificationUpdate = 0L
         while (true) {
-            withFrameNanos { }
+            if (playing) {
+                withFrameNanos { }
+            } else {
+                delay(250)
+            }
+
             val now = android.os.SystemClock.elapsedRealtime()
             val remote = castSession?.takeIf { it.isConnected }?.remoteMediaClient
             if (remote != null) {
@@ -2040,7 +2072,36 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
     @Composable
     fun PlayerScreenContent() {
             selected?.let { song ->
-                Box(Modifier.fillMaxSize().background(Color.Black)) {
+                Box(
+                    Modifier.fillMaxSize()
+                        .background(Color.Black)
+                        .pointerInput(playerReturn, selectedAlbumFolder) {
+                            var dragDistance = 0f
+                            var navigated = false
+                            val threshold = 100.dp.toPx()
+
+                            detectVerticalDragGestures(
+                                onVerticalDrag = { change, dragAmount ->
+                                    dragDistance += dragAmount
+                                    if (dragDistance > threshold && !navigated) {
+                                        navigated = true
+                                        screen = if (
+                                            playerReturn == "album" &&
+                                            selectedAlbumFolder != null
+                                        ) "album" else "library"
+                                    }
+                                },
+                                onDragEnd = {
+                                    dragDistance = 0f
+                                    navigated = false
+                                },
+                                onDragCancel = {
+                                    dragDistance = 0f
+                                    navigated = false
+                                }
+                            )
+                        }
+                ) {
                     val backdrop = artwork
                     if (artworkZoomed) {
                         PlayerArtworkSurface(
@@ -2102,13 +2163,6 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
                                     DropdownMenuItem(text = { Text("Song details") }, onClick = {
                                         showSongDetails = true; showTopPlayerMenu = false
                                     }, leadingIcon = { Icon(Icons.Default.Info, null) })
-                                    DropdownMenuItem(text = { Text(if (castSession?.isConnected == true) "Stop casting" else "Cast to device") }, onClick = {
-                                        showTopPlayerMenu = false
-                                        if (castSession?.isConnected == true) {
-                                            runCatching { CastContext.getSharedInstance(ctx).sessionManager.endCurrentSession(true) }
-                                                .onFailure { showCastErrorState.value = "Could not stop casting: ${it.message ?: "Unknown error"}" }
-                                        } else openCastPicker()
-                                    }, leadingIcon = { Icon(Icons.Default.Cast, null) })
                                 }
                             }
                         }
@@ -2954,6 +3008,43 @@ private fun RouterTunesApp(player: MediaPlayer, vlc: LibVLC) {
             Box(Modifier.align(Alignment.BottomCenter).navigationBarsPadding()) { MiniPlayerBar() }
         }
     }
+    }
+
+    if (showExitConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showExitConfirmation = false },
+            title = { Text("Exit RouterTunes?") },
+            text = {
+                Text("Do you want to exit RouterTunes?")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showExitConfirmation = false
+
+                    var currentContext: android.content.Context = ctx
+                    while (
+                        currentContext is android.content.ContextWrapper &&
+                        currentContext !is android.app.Activity
+                    ) {
+                        currentContext = currentContext.baseContext
+                    }
+
+                    (currentContext as? android.app.Activity)?.finish()
+                }) {
+                    Text("Exit")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showExitConfirmation = false
+                }) {
+                    Text("Stay")
+                }
+            },
+            containerColor = Color(0xFF1C1B1F),
+            titleContentColor = Color.White,
+            textContentColor = Color.White
+        )
     }
 
     if (showSongDetails && selected != null) {

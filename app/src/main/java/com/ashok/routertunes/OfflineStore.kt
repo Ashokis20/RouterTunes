@@ -304,28 +304,108 @@ class OfflineStore(private val context: Context, private val prefs: SharedPrefer
         return RemoteSong(t.fileName, t.playerPath, file.length(), Uri.fromFile(file).toString())
     }
 
-    /** Writes lyrics/artwork next to the saved audio file. Never throws. */
+    /** Writes lyrics/artwork safely and marks completion only after successful writes. Never throws. */
     fun saveSidecars(audioPath: String, sidecars: Sidecars) {
+        if (!sidecars.success) return
+        val dir = metaDir(audioPath)
         try {
-            val dir = metaDir(audioPath).apply { mkdirs() }
-            File(dir, ".checked").writeText("1")
-            sidecars.ttml?.let { File(dir, "lyrics.ttml").writeBytes(it) }
-            sidecars.cover?.let { File(dir, "cover.img").writeBytes(it) }
+            check(dir.isDirectory || dir.mkdirs()) { "Cannot create sidecar directory" }
+
+            // An interrupted update must remain eligible for a later repair attempt.
+            File(dir, ".checked").delete()
+
+            fun writeAtomically(target: File, write: (File) -> Unit) {
+                val temporary = File.createTempFile("${target.name}.", ".tmp", dir)
+                val backup = File.createTempFile("${target.name}.", ".bak", dir)
+                var backupReady = false
+                var installed = false
+                try {
+                    write(temporary)
+                    check(backup.delete()) {
+                        "Cannot prepare backup path for ${target.name}"
+                    }
+
+                    if (target.exists()) {
+                        check(target.renameTo(backup)) {
+                            "Cannot preserve existing ${target.name}"
+                        }
+                        backupReady = true
+                    }
+
+                    check(temporary.renameTo(target)) {
+                        "Cannot install ${target.name}"
+                    }
+                    installed = true
+                } finally {
+                    temporary.delete()
+                    if (installed) {
+                        if (backupReady) backup.delete()
+                    } else if (backupReady) {
+                        check(backup.renameTo(target)) {
+                            "Cannot restore previous ${target.name}; backup remains at $backup"
+                        }
+                    } else {
+                        backup.delete()
+                    }
+                }
+            }
+
+            sidecars.ttml?.let { bytes ->
+                writeAtomically(File(dir, "lyrics.ttml")) { file ->
+                    java.io.FileOutputStream(file).use { output ->
+                        output.write(bytes)
+                        output.fd.sync()
+                    }
+                }
+            }
+
+            sidecars.cover?.let { bytes ->
+                writeAtomically(File(dir, "cover.img")) { file ->
+                    java.io.FileOutputStream(file).use { output ->
+                        output.write(bytes)
+                        output.fd.sync()
+                    }
+                }
+            }
+
             sidecars.motion?.let { bytes ->
                 val name = sidecars.motionName ?: return@let
                 val extension = name.substringAfterLast('.', "").lowercase()
                 if (extension in setOf("mp4", "webp", "gif")) {
-                    dir.listFiles()?.filter { it.name.startsWith("motion.") }?.forEach { it.delete() }
-                    File(dir, "motion.$extension").writeBytes(bytes)
-                    File(dir, "motion.name").writeText(name)
+                    writeAtomically(File(dir, "motion.$extension")) { file ->
+                        java.io.FileOutputStream(file).use { output ->
+                            output.write(bytes)
+                            output.fd.sync()
+                        }
+                    }
+                    writeAtomically(File(dir, "motion.name")) { file ->
+                        java.io.FileOutputStream(file).use { output ->
+                            output.write(name.toByteArray(Charsets.UTF_8))
+                            output.fd.sync()
+                        }
+                    }
+                    dir.listFiles()?.filter {
+                        it.name.startsWith("motion.") &&
+                            it.name !in setOf("motion.$extension", "motion.name")
+                    }?.forEach { it.delete() }
                 }
             }
-        } catch (_: Exception) {}
+
+            writeAtomically(File(dir, ".checked")) { file ->
+                java.io.FileOutputStream(file).use { output ->
+                    output.write("1".toByteArray(Charsets.UTF_8))
+                    output.fd.sync()
+                }
+            }
+        } catch (_: Exception) {
+            // Keep the track eligible for a later metadata repair.
+            File(dir, ".checked").delete()
+        }
     }
 
-    /** True when lyrics/artwork were never saved for this track and the router was never asked for them. */
+    /** True when sidecar lookup has not completed successfully for this track. */
     fun needsExtras(audioPath: String): Boolean =
-        !File(metaDir(audioPath), ".checked").isFile && !hasAnyExtras(audioPath)
+        !File(metaDir(audioPath), ".checked").isFile
 
     fun hasAnyExtras(audioPath: String): Boolean {
         val dir = metaDir(audioPath)

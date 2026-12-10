@@ -95,6 +95,20 @@ chmod +x ./gradlew
 
 The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
 
+
+## Version 1.0 — ARM Mobile Edition
+
+This release is built specifically for ARM-based Android mobile devices.
+
+### Native architecture support
+- `arm64-v8a` — 64-bit ARM Android devices.
+- `armeabi-v7a` — 32-bit ARM Android devices.
+- x86 and x86_64 native libraries have been excluded to reduce APK size.
+
+The release APK is approximately 108 MB, compared with the previous 217 MB build.
+
+All existing RouterTunes features are retained. This is an Android mobile build, not a desktop x86/x64 distribution.
+
 ## Version 5.0.2 startup reliability update
 
 - Restores saved local audio display names on an IO worker instead of querying Android document/media providers on the main thread.
@@ -107,7 +121,7 @@ The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
 ## Project details
 
 - **Application ID:** `com.ashok.routertunes`
-- **Version:** `5.0.2` (version code 40)
+- **Version:** `1.0` (version code 40)
 - **Minimum Android version:** Android 8.0 (API 26)
 - **Compile SDK:** 36
 - **UI:** Kotlin / Jetpack Compose

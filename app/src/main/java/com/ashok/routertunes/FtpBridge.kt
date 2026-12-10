@@ -21,7 +21,8 @@ class Sidecars(
     val ttml: ByteArray? = null,
     val cover: ByteArray? = null,
     val motion: ByteArray? = null,
-    val motionName: String? = null
+    val motionName: String? = null,
+    val success: Boolean = false
 )
 
 open class FtpBridge(
@@ -225,21 +226,33 @@ open class FtpBridge(
     }
 
 
-    /** Downloads a complete FTP track to a caller-owned destination file. */
+    /** Downloads a complete FTP track safely through a temporary file. */
     open fun downloadTo(path: String, destination: java.io.File, onProgress: (Long, Long) -> Unit = { _, _ -> }) = ftpOperationLock.withLock {
         val ftp = newFtpClient()
+        val temporary = java.io.File(destination.parentFile, destination.name + ".part")
         try {
+            destination.parentFile?.let { parent ->
+                check((parent.isDirectory || parent.mkdirs()) && parent.canWrite()) {
+                    "Download directory is not writable: $parent"
+                }
+            }
+            check(!destination.exists()) { "Download destination already exists: $destination" }
+            if (temporary.exists()) {
+                check(temporary.delete()) { "Cannot remove incomplete temporary download: $temporary" }
+            }
+
             ftp.connect(cfg.host, cfg.port)
             check(ftp.login(cfg.username, cfg.password)) { "FTP login failed: ${ftp.replyString}" }
             ftp.enterLocalPassiveMode()
             ftp.setFileType(FTP.BINARY_FILE_TYPE)
-            val total = ftp.getSize(path)?.toLongOrNull() ?: -1L
+
+            val total = ftp.getSize(path)?.toLongOrNull()?.takeIf { it >= 0L } ?: -1L
             val input = ftp.retrieveFileStream(path) ?: error("FTP RETR failed: ${ftp.replyString}")
-            destination.parentFile?.mkdirs()
+
+            var copied = 0L
             input.use { source ->
-                destination.outputStream().buffered().use { output ->
+                temporary.outputStream().buffered().use { output ->
                     val buffer = ByteArray(64 * 1024)
-                    var copied = 0L
                     while (true) {
                         val count = source.read(buffer)
                         if (count < 0) break
@@ -249,9 +262,21 @@ open class FtpBridge(
                     }
                 }
             }
-            check(ftp.completePendingCommand()) { "FTP download did not complete: ${ftp.replyString}" }
+
+            check(ftp.completePendingCommand()) {
+                "FTP download did not complete: ${ftp.replyString}"
+            }
+            check(total < 0L || copied == total) {
+                "Incomplete FTP download: received $copied of $total bytes"
+            }
+            check(temporary.length() == copied) {
+                "Temporary download size does not match received data"
+            }
+            check(temporary.renameTo(destination)) {
+                "Could not finalize downloaded file: $destination"
+            }
         } catch (e: Exception) {
-            destination.delete()
+            temporary.delete()
             throw e
         } finally {
             try { if (ftp.isConnected) { ftp.logout(); ftp.disconnect() } } catch (_: Exception) {}
@@ -294,19 +319,30 @@ open class FtpBridge(
                 fun read(name: String, maxBytes: Long): ByteArray? {
                     val size = sizes[name] ?: 0L
                     if (size > maxBytes) return null
-                    val input = ftp.retrieveFileStream(folder.trimEnd('/') + "/" + name) ?: return null
+                    val input = ftp.retrieveFileStream(folder.trimEnd('/') + "/" + name)
+                        ?: error("FTP RETR failed for '$name': ${ftp.replyString}")
                     val output = java.io.ByteArrayOutputStream()
                     input.use { stream ->
                         val buffer = ByteArray(16 * 1024)
+                        var received = 0L
                         while (true) {
                             val count = stream.read(buffer)
                             if (count < 0) break
+                            received += count
+                            check(received <= maxBytes) {
+                                "FTP sidecar '$name' exceeds the $maxBytes byte limit"
+                            }
                             output.write(buffer, 0, count)
                         }
                     }
-                    val completed = ftp.completePendingCommand()
+                    check(ftp.completePendingCommand()) {
+                        "FTP sidecar transfer did not complete for '$name': ${ftp.replyString}"
+                    }
                     val bytes = output.toByteArray()
-                    return if (completed && bytes.isNotEmpty()) bytes else null
+                    check(size <= 0L || bytes.size.toLong() == size) {
+                        "Incomplete FTP sidecar transfer for '$name': received ${bytes.size} of $size bytes"
+                    }
+                    return bytes.takeIf { it.isNotEmpty() }
                 }
                 var ttml: ByteArray? = null
                 if (baseName != null) {
@@ -333,7 +369,7 @@ open class FtpBridge(
                     find("cover.jpg", "folder.jpg", "front.jpg", "album.jpg", "albumart.jpg", "cover.jpeg",
                         "folder.jpeg", "cover.png", "folder.png", "front.png")?.let { cover = read(it, 8_000_000L) }
                 }
-                return@withLock Sidecars(ttml, cover, motion, motionName)
+                return@withLock Sidecars(ttml, cover, motion, motionName, success = true)
             } catch (e: Exception) {
                 lastError = e
                 if (attempt == 0) try { Thread.sleep(300) } catch (_: InterruptedException) {
